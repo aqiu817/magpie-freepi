@@ -1,6 +1,6 @@
 {
   "name": "magpie-freepi-auth",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "OpenCode provider plugin: FreePi (api.freepi.ai) free ad-supported model gateway for magpie",
   "type": "module",
   "main": "./index.mjs",
