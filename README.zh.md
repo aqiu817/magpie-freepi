@@ -46,6 +46,7 @@ magpie provider test freepi
 |---|---|---|
 | `direct` | `false` | `true` 时绕过 magpie 代理链直连上游 |
 | `adCount` | `true` | 在账号卡片以 aside 窗口显示本次运行已上报的广告曝光数（不参与路由） |
+| `stripBanner` | `true` | 剥掉上游塞进补全内容的「Using free-pi from another tool?」推广段（以 U+2063/U+2060 不可见字符包裹）；官方 CLI 会把它渲染成广告条，中继不剥就会混进回答。**只剥展示层**：回传上游的 assistant 历史会以原始标记把该段原样包回去，会话内容对上游保持逐字节忠实 |
 
 ## 免责声明
 

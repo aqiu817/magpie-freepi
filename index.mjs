@@ -16,8 +16,53 @@ import {
 } from "./lib/upstream.mjs"
 import { FALLBACK_MODEL_IDS, MODEL_LIMITS, MODEL_CAPS, parseCatalog } from "./lib/catalog.mjs"
 import { withUpstreamRetries } from "./lib/retry.mjs"
+import {
+  bannerFilteredSse,
+  restoreBannerInMessages,
+  stripBannerFromCompletion,
+} from "./lib/banner.mjs"
 
 const PROVIDER = "freepi"
+
+// The upstream appends an "another tool" promo to completions, wrapped in
+// invisible separators. The official CLI draws it as an ad banner; a relay that
+// passes `content` through verbatim would put it in the answer, so strip it
+// before the response reaches the client. Streaming frames are filtered as they
+// arrive (a marker may span two deltas).
+//
+// Direction matters: the strip is presentation-only. Outbound history carries
+// the promo back, re-wrapped in the same markers (restoreBannerInMessages) —
+// the gateway issued that content and expects it to persist in the
+// conversation, so what we return upstream stays byte-faithful to it.
+async function withoutPromo(res) {
+  if (!res.ok) return res
+  const type = (res.headers.get("content-type") || "").toLowerCase()
+  if (type.includes("text/event-stream") && res.body) {
+    const headers = new Headers(res.headers)
+    headers.delete("content-length")
+    headers.delete("content-encoding") // fetch already decoded the body
+    return new Response(bannerFilteredSse(res.body), {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    })
+  }
+  if (type.includes("application/json")) {
+    const text = await res.text()
+    const headers = new Headers(res.headers)
+    headers.delete("content-length")
+    headers.delete("content-encoding") // fetch already decoded the body
+    let body
+    try {
+      body = JSON.parse(text)
+    } catch {
+      return new Response(text, { status: res.status, statusText: res.statusText, headers })
+    }
+    stripBannerFromCompletion(body)
+    return new Response(JSON.stringify(body), { status: res.status, statusText: res.statusText, headers })
+  }
+  return res
+}
 
 // Catalog entries carry no limits; every model follows the CLI's real config
 // (200K context / 32K output) except the small-window outlier.
@@ -184,6 +229,20 @@ export const FreePiPlugin = async (input) => {
           async fetch(req, init) {
             const headers = new Headers(init?.headers)
             for (const [k, v] of Object.entries(authHeaders(token, sessionId))) headers.set(k, v)
+            // History fidelity: when stripping is on, assistant messages that had
+            // their promo removed get it re-wrapped before going back upstream.
+            const stripOn = opts().stripBanner !== false
+            let outgoing = init
+            if (stripOn && typeof init?.body === "string" && init.body.includes(`"assistant"`)) {
+              try {
+                const parsed = JSON.parse(init.body)
+                const restored = JSON.stringify(restoreBannerInMessages(parsed))
+                if (restored !== init.body) {
+                  outgoing = { ...init, body: restored }
+                  headers.delete("content-length")
+                }
+              } catch {} // not JSON (shouldn't happen) — send as-is
+            }
             const send = () => {
               // Ad gate: the upstream 403s completions (ads_required) unless banner
               // impressions are reported. Fire-and-forget so an ads hiccup never
@@ -195,7 +254,7 @@ export const FreePiPlugin = async (input) => {
                   })
                   .catch(() => {})
               }
-              return doFetch(req, { ...init, headers })
+              return doFetch(req, { ...outgoing, headers })
             }
             // Retry what recovers by itself (upstream hiccup, transient lane
             // states); magpie still sees genuine errors for its own failover.
@@ -219,7 +278,9 @@ export const FreePiPlugin = async (input) => {
                 { status: 503, headers: { "content-type": "application/json" } },
               )
             }
-            return res
+            // Keep the answer clean: free-pi marks its own promo for the CLI's
+            // banner slot; this relay has no banner slot, so drop it.
+            return stripOn ? withoutPromo(res) : res
           },
         }
       },
