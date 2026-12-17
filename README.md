@@ -36,7 +36,7 @@ Check the live list in magpie's model picker. **Every model consumes the daily c
 
 Your remaining daily credits (the allowance is set by free-pi — 4,000/day at the time of writing, down from 15,000 earlier in November; resets at UTC midnight) show on the account card and in `magpie quota`.
 
-Context/output limits come from [models.dev](https://models.dev) (matched via the upstream `stats_id`): most models are ~1M context; unmatched entries default to 128k/16k. The upstream may still cap per request.
+Context/output limits mirror the free-pi CLI's per-model configuration (`CONTEXT_WINDOWS` / `contextWindowFor` in `src/provider.ts`, checked against v0.6.36): 1M-class models report 420K (the server caps prompts at 500K), Savant 1.4 reports 3.4M (server cap 4M), and unknown models default to 262,144. Output is 32,768 for every model. The upstream may still cap per request.
 
 ## Options
 
@@ -65,7 +65,7 @@ node --test test/freepi.test.mjs
 ```
 index.mjs            # entry: FreePiPlugin (the only plugin export) + _internal
 lib/upstream.mjs     # upstream contract: constants/version pin/headers/device flow/ad gate
-lib/catalog.mjs      # static model table + catalog parsing + models.dev limits
+lib/catalog.mjs      # static model table + catalog parsing + free-pi CLI limits
 test/                # node:test with mocked fetch, no real network
 ```
 
