@@ -7,6 +7,7 @@ import {
   BASE,
   authHeaders,
   getOrCreateSessionId,
+  rotateSessionId,
   postJson,
   getJson,
   reportImpression,
@@ -144,9 +145,9 @@ function dailyWindow(me) {
 
 export const FreePiPlugin = async (input) => {
   const opts = () => input?.magpie?.options ?? input?.magpie?.option ?? {}
-  // One stable per-install lease (persisted by getOrCreateSessionId) shared by
-  // every header injection point in this plugin instance.
-  const sessionId = getOrCreateSessionId()
+  // One per-install lease (persisted by getOrCreateSessionId) shared by every
+  // header injection point; rotateSessionId replaces it when the gate flags it.
+  let sessionId = getOrCreateSessionId()
   let adCount = 0 // banner impressions reported by this host process
 
   // The upstream forces clients whose x-client-version is below /client-version.min
@@ -227,8 +228,9 @@ export const FreePiPlugin = async (input) => {
         return {
           baseURL: `${BASE}/v1`,
           async fetch(req, init) {
-            const headers = new Headers(init?.headers)
-            for (const [k, v] of Object.entries(authHeaders(token, sessionId))) headers.set(k, v)
+            // One uuid per request, the same one the impression below records —
+            // a chat whose turn id differs from its impression reads as ad-less.
+            const turnId = token ? crypto.randomUUID() : undefined
             // History fidelity: when stripping is on, assistant messages that had
             // their promo removed get it re-wrapped before going back upstream.
             const stripOn = opts().stripBanner !== false
@@ -239,16 +241,17 @@ export const FreePiPlugin = async (input) => {
                 const restored = JSON.stringify(restoreBannerInMessages(parsed))
                 if (restored !== init.body) {
                   outgoing = { ...init, body: restored }
-                  headers.delete("content-length")
                 }
               } catch {} // not JSON (shouldn't happen) — send as-is
             }
             const send = () => {
+              const headers = new Headers(outgoing?.headers)
+              for (const [k, v] of Object.entries(authHeaders(token, sessionId, turnId))) headers.set(k, v)
               // Ad gate: the upstream 403s completions (ads_required) unless banner
               // impressions are reported. Fire-and-forget so an ads hiccup never
               // delays or breaks a request; anonymous requests skip it entirely.
               if (token) {
-                reportImpression(token, { fetchImpl: doFetch, sessionId })
+                reportImpression(token, { fetchImpl: doFetch, sessionId, turnId })
                   .then((n) => {
                     adCount += n
                   })
@@ -258,25 +261,33 @@ export const FreePiPlugin = async (input) => {
             }
             // Retry what recovers by itself (upstream hiccup, transient lane
             // states); magpie still sees genuine errors for its own failover.
-            const res = await withUpstreamRetries(send)
-            // Forced-update gate: the server 426s every model when our pinned
-            // x-client-version is below its min (all models die at once, before
-            // routing). Translate it so the host/user sees the cause, and retry
-            // the version watcher immediately in case only the stale pin missed it.
+            let res = await withUpstreamRetries(send)
+            // The 426 gate has two causes with the same status and different fixes:
+            //   - our pinned x-client-version fell behind /client-version's min —
+            //     recalibrate and retry once with the bumped pin;
+            //   - this session id was flagged "unofficial Freepi client" — every
+            //     model refuses with the same id while a fresh uuid answers 200
+            //     (measured by pingmike2/freepi-magpie-plugin, 2026-12-23), so
+            //     retire the lease on disk and retry once with the new one.
             if (res.status === 426) {
-              watchVersion().catch(() => {})
-              return new Response(
-                JSON.stringify({
-                  error: {
-                    message:
-                      "free-pi 要求更新的客户端版本（插件将自动校准；若持续出现请更新本插件）。上游响应：" +
-                      (await res.text().catch(() => "")),
-                    type: "free_pi_error",
-                    code: "upgrade_required",
-                  },
-                }),
-                { status: 503, headers: { "content-type": "application/json" } },
-              )
+              await watchVersion()
+              const text = await res.clone().text().catch(() => "")
+              sessionId = rotateSessionId()
+              res = await send()
+              if (res.status === 426) {
+                return new Response(
+                  JSON.stringify({
+                    error: {
+                      message:
+                        "free-pi 拒绝本客户端（已自动校准版本并更换会话标识；若持续出现请更新本插件）。上游响应：" +
+                        text.slice(0, 400),
+                      type: "free_pi_error",
+                      code: "upgrade_required",
+                    },
+                  }),
+                  { status: 503, headers: { "content-type": "application/json" } },
+                )
+              }
             }
             // Keep the answer clean: free-pi marks its own promo for the CLI's
             // banner slot; this relay has no banner slot, so drop it.

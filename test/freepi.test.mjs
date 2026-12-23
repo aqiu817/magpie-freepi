@@ -8,7 +8,9 @@ import { FreePiPlugin, _internal } from "../index.mjs"
 import {
   BASE,
   authHeaders,
+  adsHeaders,
   getOrCreateSessionId,
+  rotateSessionId,
   calibrateClientVersion,
   clampIntervalMs,
   getClientVersion,
@@ -76,16 +78,28 @@ const SAMPLE_CATALOG = {
   ],
 }
 
-test("authHeaders: versioned trio, explicit or lazily resolved session id", () => {
-  const explicit = authHeaders(null, "sess-1")
+test("authHeaders: session + version + ad-context opt-out, optional turn id, NO user-agent", () => {
+  const explicit = authHeaders(null, "sess-1", "turn-1")
   assert.equal(explicit["x-session-id"], "sess-1")
   assert.equal(explicit["x-client-version"], getClientVersion())
-  assert.equal(explicit["user-agent"], `free-pi-cli/${getClientVersion()}`)
+  assert.equal(explicit["x-ad-context"], "none") // the CLI's own opt-out; without it the promo leaks
+  assert.equal(explicit["x-turn-id"], "turn-1")
+  assert.ok(!("user-agent" in explicit)) // claiming to be the CLI while behaving unlike it = the flagged mismatch
   assert.ok(!("authorization" in explicit))
   const anon = authHeaders(null) // no id passed -> the per-install id resolves to a UUID
   assert.match(anon["x-session-id"], UUID_RE)
+  assert.ok(!("x-turn-id" in anon)) // turn id only when provided
   const authed = authHeaders("jwt", "sess-1")
   assert.equal(authed.authorization, "Bearer jwt")
+})
+
+test("rotateSessionId: mints a fresh lease and persists it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "freepi-rot-"))
+  const first = getOrCreateSessionId(dir)
+  const second = rotateSessionId(dir)
+  assert.notEqual(first, second)
+  assert.match(second, UUID_RE)
+  assert.equal(getOrCreateSessionId(dir), second) // the disk copy moved too
 })
 
 test("getOrCreateSessionId: persists per install, reuses the file, tolerates a blocked path", () => {
@@ -282,23 +296,38 @@ test("pollForToken: returns token on 200", async () => {
   assert.equal(r.token, "t1")
 })
 
-test("reportImpression: full flow reports once with the right payload", async () => {
+test("reportImpression: full flow reports once; ads/next carries the CLI fingerprint set", async () => {
   await withFetch(
     [
       ["/ads/next", () => json({ ad_id: "a1", click_token: "ct", imp_url: `${BASE}/imp/px` })],
       ["/ads/impression", () => json({ ok: true })],
     ],
     async (f) => {
-      const n = await reportImpression("jwt", { sessionId: "sess-1" })
+      const n = await reportImpression("jwt", { sessionId: "sess-1", turnId: "turn-9" })
       assert.equal(n, 1)
       const next = f.calls.find((c) => c.url.includes("/ads/next"))
       assert.equal(next.headers.authorization, "Bearer jwt")
       assert.equal(next.headers["x-session-id"], "sess-1")
+      assert.equal(next.headers["x-turn-id"], "turn-9") // impression and chat share the turn
+      assert.equal(next.headers["x-ad-layout"], "2")
+      assert.ok(next.headers["x-client-os"])
+      assert.ok(next.headers["x-client-timezone"])
       const imp = f.calls.find((c) => c.url.includes("/ads/impression"))
       assert.deepEqual(JSON.parse(imp.init.body), { ad_id: "a1", click_token: "ct", imp_fired: true })
       assert.ok(f.calls.some((c) => c.url.includes("/imp/px")))
     },
   )
+})
+
+test("adsHeaders: chat headers stay lean (no os/arch on chat), ads get the fingerprint set", () => {
+  const chat = authHeaders("jwt", "sess-1", "turn-1")
+  assert.ok(!("x-client-os" in chat))
+  assert.ok(!("x-ad-layout" in chat))
+  const ads = adsHeaders("jwt", "sess-1", "turn-1")
+  assert.equal(ads["x-client-os"], process.platform)
+  assert.equal(ads["x-client-arch"], process.arch)
+  assert.equal(ads["x-ad-layout"], "2")
+  assert.equal(ads["x-ad-context"], "none")
 })
 
 test("reportImpression: no ad or transport error both yield 0 without throwing", async () => {
@@ -314,7 +343,7 @@ test("reportImpression: no ad or transport error both yield 0 without throwing",
   assert.equal(b, 0)
 })
 
-test("loader.fetch (oauth): injects the header quartet and fires an impression", async () => {
+test("loader.fetch (oauth): session+version+ad-context+turn-id, impression shares the turn", async () => {
   await withFetch(
     [
       ["/v1/chat/completions", () => json({ ok: true })],
@@ -332,12 +361,14 @@ test("loader.fetch (oauth): injects the header quartet and fires an impression",
       assert.equal(res.status, 200)
       const chat = f.calls.find((c) => c.url.includes("/v1/chat/completions"))
       assert.equal(chat.headers.authorization, "Bearer jwt")
-      // the plugin resolves ONE per-install lease; chat and ad calls share it
       assert.match(chat.headers["x-session-id"], UUID_RE)
+      assert.equal(chat.headers["x-ad-context"], "none")
+      assert.ok(!("user-agent" in chat.headers))
       const ads = f.calls.find((c) => c.url.includes("/ads/next"))
       assert.equal(ads.headers["x-session-id"], chat.headers["x-session-id"])
+      assert.equal(ads.headers["x-turn-id"], chat.headers["x-turn-id"]) // one turn, one uuid
+      assert.match(chat.headers["x-turn-id"], UUID_RE)
       assert.equal(chat.headers["x-client-version"], getClientVersion())
-      assert.equal(chat.headers["user-agent"], `free-pi-cli/${getClientVersion()}`)
       assert.equal(chat.init.body, JSON.stringify({ model: "deepseek-v4-flash", messages: [] }))
       await new Promise((r) => setTimeout(r, 20))
       assert.ok(f.calls.some((c) => c.url.includes("/ads/impression")))
@@ -358,36 +389,78 @@ test("loader.fetch (legacy api account): no bearer, no impression", async () => 
   })
 })
 
-test("loader.fetch: 426 upgrade_required becomes a 503 with a clear message and re-calibrates", async () => {
-  // the pin is module-level and earlier tests calibrate it; measure from here
+test("loader.fetch: 426 from a stale pin recalibrates and retries successfully in-call", async () => {
   const before = getClientVersion()
   const bumped = before.split(".").map(Number)
   bumped[bumped.length - 1] += 1
   const next = bumped.join(".")
+  await withFetch([], async () => {
+    const hooks = await FreePiPlugin({})
+    const f2 = mockFetch([
+      ["/client-version", () => json({ min: next, latest: next, models: [] })],
+      ["/v1/chat/completions", (u, init) => {
+        const v = new Headers(init?.headers ?? {}).get("x-client-version")
+        return v === next ? json({ ok: true }) : json({ code: "upgrade_required", message: `min is ${next}` }, 426)
+      }],
+    ])
+    globalThis.fetch = f2
+    try {
+      const { fetch: wrapped } = await hooks.auth.loader(async () => ({ type: "oauth", access: "jwt" }))
+      const res = await wrapped(`${BASE}/v1/chat/completions`, { method: "POST", body: "{}" })
+      assert.equal(res.status, 200) // recovered in-call with the bumped pin
+      assert.equal(getClientVersion(), next)
+    } finally {
+      globalThis.fetch = f2
+      calibrateClientVersion({ latest: before }) // restore for the always-last calibrate test
+    }
+  })
+})
+
+test("loader.fetch: 426 unofficial-client retires the session id and retries on a fresh lease", async () => {
+  process.env.MAGPIE_FREEPI_DIR = mkdtempSync(join(tmpdir(), "freepi-426-"))
+  let attempts = 0
+  const seenSessions = []
   await withFetch(
-    [["/v1/chat/completions", () => json({ code: "upgrade_required", message: `below the required minimum (${next})` }, 426)]],
+    [
+      ["/client-version", () => json({ min: "0.6.28", latest: "0.6.45", models: [] })],
+      ["/ads/next", () => json({ ad_id: "a1", click_token: "ct" })],
+      ["/ads/impression", () => json({ ok: true })],
+      ["/v1/chat/completions", (u, init) => {
+        attempts++
+        seenSessions.push(new Headers(init?.headers ?? {}).get("x-session-id"))
+        return attempts === 1 ? json({ code: "upgrade_required", message: "unofficial Freepi client" }, 426) : json({ ok: true })
+      }],
+    ],
     async (f) => {
       const hooks = await FreePiPlugin({})
-      f.calls.length = 0
-      const f2 = mockFetch([
-        ["/client-version", () => json({ min: next, latest: next, models: [] })],
-        ["/v1/chat/completions", () => json({ code: "upgrade_required", message: `below the required minimum (${next})` }, 426)],
-      ])
-      globalThis.fetch = f2
-      try {
-        const { fetch: wrapped } = await hooks.auth.loader(async () => ({ type: "oauth", access: "jwt" }))
-        const res = await wrapped(`${BASE}/v1/chat/completions`, { method: "POST", body: "{}" })
-        assert.equal(res.status, 503) // not the bare 426 the host would treat as model-level
-        const body = await res.json()
-        assert.equal(body.error.code, "upgrade_required")
-        assert.match(body.error.message, new RegExp(next)) // upstream text preserved
-        await new Promise((r) => setTimeout(r, 30)) // the triggered watchVersion
-        assert.equal(getClientVersion(), next) // pin re-calibrated immediately
-      } finally {
-        globalThis.fetch = f
-        // restore the pin so the always-last calibrate test starts from a known value
-        calibrateClientVersion({ latest: before })
-      }
+      const { fetch: wrapped } = await hooks.auth.loader(async () => ({ type: "oauth", access: "jwt" }))
+      const res = await wrapped(`${BASE}/v1/chat/completions`, { method: "POST", body: "{}" })
+      assert.equal(res.status, 200) // fresh lease answered
+      assert.equal(attempts, 2)
+      assert.notEqual(seenSessions[0], seenSessions[1]) // the flagged lease was replaced
+      assert.match(seenSessions[1], UUID_RE)
+      assert.equal(readFileSync(join(process.env.MAGPIE_FREEPI_DIR, "session-id"), "utf8").trim(), seenSessions[1])
+    },
+  )
+})
+
+test("loader.fetch: 426 persisting on a fresh lease becomes a clear 503", async () => {
+  process.env.MAGPIE_FREEPI_DIR = mkdtempSync(join(tmpdir(), "freepi-426b-"))
+  await withFetch(
+    [
+      ["/client-version", () => json({ min: "0.6.45", latest: "0.6.45", models: [] })],
+      ["/ads/next", () => json({ ad_id: "a1", click_token: "ct" })],
+      ["/ads/impression", () => json({ ok: true })],
+      ["/v1/chat/completions", () => json({ code: "upgrade_required", message: "unofficial Freepi client (0.6.45)" }, 426)],
+    ],
+    async (f) => {
+      const hooks = await FreePiPlugin({})
+      const { fetch: wrapped } = await hooks.auth.loader(async () => ({ type: "oauth", access: "jwt" }))
+      const res = await wrapped(`${BASE}/v1/chat/completions`, { method: "POST", body: "{}" })
+      assert.equal(res.status, 503) // not the bare 426 the host would treat as model-level
+      const body = await res.json()
+      assert.equal(body.error.code, "upgrade_required")
+      assert.match(body.error.message, /unofficial Freepi client/) // upstream text preserved
     },
   )
 })
