@@ -17,7 +17,14 @@ import {
   pollForToken,
   reportImpression,
 } from "../lib/upstream.mjs"
-import { FALLBACK_MODEL_IDS, MODEL_LIMITS, parseCatalog } from "../lib/catalog.mjs"
+import {
+  FALLBACK_MODEL_IDS,
+  parseCatalog,
+  contextWindowFor,
+  limitFor,
+  DEFAULT_CONTEXT_WINDOW,
+  OUTPUT_LIMIT,
+} from "../lib/catalog.mjs"
 import { withUpstreamRetries } from "../lib/retry.mjs"
 import {
   BANNER_END,
@@ -148,13 +155,37 @@ test("parseCatalog: empty and malformed bodies yield empty list", () => {
   assert.deepEqual(parseCatalog({ models: "nope" }), [])
 })
 
-test("staticModels: one entry per fallback id, CLI-real limits (200K/32K)", () => {
+test("staticModels: one entry per fallback id, per-model CLI windows", () => {
   const models = _internal.staticModels()
   assert.equal(Object.keys(models).length, FALLBACK_MODEL_IDS.length)
-  assert.deepEqual(models["deepseek-v4-flash"].limit, MODEL_LIMITS.default)
-  assert.equal(models["particle"].limit.context, 200_000) // CLI config, not models.dev's raw window
+  assert.equal(models["deepseek-v4-flash"].limit.context, 420_000)
+  assert.equal(models["deepseek-v4.1-flash"].limit.context, 420_000)
+  assert.equal(models["deepseek-v4.1-flash-1017-ultrafast"].limit.context, 200_000)
+  assert.equal(models["particle"].limit.context, 420_000)
   assert.equal(models["particle"].limit.output, 32_768)
   assert.equal(models["deepseek-v4-flash"].tool_call, true)
+})
+
+test("contextWindowFor / limitFor mirror free-pi-cli windows", () => {
+  assert.equal(DEFAULT_CONTEXT_WINDOW, 262_144)
+  assert.equal(OUTPUT_LIMIT, 32_768)
+  // explicit windows
+  assert.equal(contextWindowFor("particle"), 420_000)
+  assert.equal(contextWindowFor("savant-1.4"), 3_400_000)
+  assert.equal(contextWindowFor("abliterated-large-v2"), 200_000)
+  assert.equal(contextWindowFor("qwen3.7-flash"), 185_000)
+  assert.equal(contextWindowFor("gpt-6.2-astra"), 195_000)
+  assert.equal(contextWindowFor("gpt-oss-20b"), 131_072)
+  // DeepSeek families without an explicit entry keep the large window, even
+  // for future variants such as the abliterated Flash.
+  assert.equal(contextWindowFor("deepseek-v4.1-flash-abliterated"), 420_000)
+  assert.equal(contextWindowFor("deepseek/deepseek-v4-pro"), 420_000)
+  // unknown / unlisted models take the smallest catalog window
+  assert.equal(contextWindowFor("claude-haiku-5.5"), 262_144)
+  assert.equal(contextWindowFor("solar-pro-4"), 262_144)
+  // output is always the server ceiling
+  assert.deepEqual(limitFor("anything"), { context: 262_144, output: 32_768 })
+  assert.deepEqual(limitFor("particle"), { context: 420_000, output: 32_768 })
 })
 
 test("staticModels: capability flags per model, conservative for unknown ids", () => {
@@ -581,7 +612,9 @@ test("provider.models: live catalog maps rate/free; failure keeps magpie's list"
     assert.equal(out["deepseek-v4-flash"].rate, 1)
     assert.equal(out["deepseek-v4-flash"].free, true) // structured free:true from the catalog
     assert.equal(out["claude-haiku-5.5"].api.id, "claude-haiku-5.5") // not the base model's
-    assert.equal(out["solar-pro-4"].limit.context, 200_000) // CLI-real limit, not the base's
+    assert.equal(out["solar-pro-4"].limit.context, 262_144) // unknown model -> conservative default, not the base's
+    assert.equal(out["particle"].limit.context, 420_000)
+    assert.equal(out["claude-haiku-5.5"].limit.context, 262_144)
     assert.equal(out["solar-pro-4"].tool_call, true)
     assert.equal(out["particle"].attachment, true) // caps follow the model, not the base
     assert.equal(out["deepseek-v4-flash"].attachment, false) // even when the base has images

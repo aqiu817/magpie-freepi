@@ -15,7 +15,7 @@ import {
   pollForToken,
   calibrateClientVersion,
 } from "./lib/upstream.mjs"
-import { FALLBACK_MODEL_IDS, MODEL_LIMITS, MODEL_CAPS, parseCatalog } from "./lib/catalog.mjs"
+import { FALLBACK_MODEL_IDS, MODEL_CAPS, limitFor, parseCatalog } from "./lib/catalog.mjs"
 import { withUpstreamRetries } from "./lib/retry.mjs"
 import {
   bannerFilteredSse,
@@ -65,10 +65,8 @@ async function withoutPromo(res) {
   return res
 }
 
-// Catalog entries carry no limits; every model follows the CLI's real config
-// (200K context / 32K output) except the small-window outlier.
-const DEFAULT_LIMIT = { context: 200_000, output: 32_768 }
-const limitFor = (id) => MODEL_LIMITS[id] ?? DEFAULT_LIMIT
+// Catalog entries carry no limits; mirror the windows the free-pi CLI reports
+// (which already keeps a margin under the server's prompt-size cap).
 
 // magpie reads the top-level reasoning/attachment/modalities fields of a model
 // entry (a capabilities object alone is ignored), so both shapes are emitted.

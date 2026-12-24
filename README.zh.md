@@ -36,7 +36,7 @@ magpie provider test freepi
 
 剩余每日额度（额度值由上游定，实测 2026-11-28 为 4,000 credits/日、UTC 零点重置）显示在账号卡片和 `magpie quota` 里。
 
-上下文/输出上限来自 [models.dev](https://models.dev)（按上游 `stats_id` 反查）：多数模型 1M 级上下文；未收录模型按 128k/16k 保守标注。上游可能另有每请求限制。
+上下文/输出上限与 free-pi CLI 的按模型配置保持一致（`src/provider.ts` 的 `CONTEXT_WINDOWS` / `contextWindowFor`，已核对 v0.6.36）：1M 级模型上报 420K（服务端 prompt 上限约 500K），Savant 1.4 上报 3.4M（服务端上限 4M），未收录模型保守按 262,144。所有模型输出上限为 32,768。上游仍可能按请求额外限制。
 
 ## 选项
 
@@ -65,7 +65,7 @@ node --test test/freepi.test.mjs
 ```
 index.mjs            # 入口：FreePiPlugin（唯一插件导出）+ _internal
 lib/upstream.mjs     # 上游契约：常量/版本自校准/头/device flow/广告门
-lib/catalog.mjs      # 静态模型表 + 目录解析 + models.dev limits
+lib/catalog.mjs      # 静态模型表 + 目录解析 + free-pi CLI limits
 test/                # node:test，mock fetch，不打真网
 ```
 
